@@ -13,6 +13,7 @@
 #include <array>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <wil/stl.h>
 #include <wil/win32_helpers.h>
@@ -107,6 +108,30 @@ namespace Microsoft::Terminal::Protocol
             return module;
         }
 
+        struct ApartmentKey
+        {
+            APTTYPE type = APTTYPE_CURRENT;
+            DWORD threadId = 0;
+
+            bool operator==(const ApartmentKey&) const noexcept = default;
+        };
+
+        [[nodiscard]] inline HRESULT GetCurrentApartmentKey(ApartmentKey& key) noexcept
+        {
+            APTTYPE apartmentType{};
+            APTTYPEQUALIFIER apartmentQualifier{};
+            RETURN_IF_FAILED(CoGetApartmentType(&apartmentType, &apartmentQualifier));
+            // CoRegisterClassObject(..., CLSCTX_INPROC_SERVER, ...) is scoped
+            // to the calling apartment. All MTA threads share one apartment,
+            // while each STA thread owns a distinct apartment.
+            const auto isSta = apartmentType == APTTYPE_STA || apartmentType == APTTYPE_MAINSTA;
+            key = ApartmentKey{
+                .type = isSta ? APTTYPE_STA : apartmentType,
+                .threadId = isSta ? GetCurrentThreadId() : 0,
+            };
+            return S_OK;
+        }
+
         class ProxyRegistration
         {
         public:
@@ -114,10 +139,16 @@ namespace Microsoft::Terminal::Protocol
             try
             {
                 RETURN_HR_IF(E_INVALIDARG, !module);
+                ApartmentKey apartment{};
+                RETURN_IF_FAILED(GetCurrentApartmentKey(apartment));
+
                 std::lock_guard lock{ _mutex };
-                if (_cookie)
+                for (const auto& entry : _registrations)
                 {
-                    return S_OK;
+                    if (entry.apartment == apartment)
+                    {
+                        return S_OK;
+                    }
                 }
 
                 const auto getProxyDllInfo = reinterpret_cast<GetProxyDllInfo>(GetProcAddress(module, "GetProxyDllInfo"));
@@ -159,7 +190,7 @@ namespace Microsoft::Terminal::Protocol
                     RETURN_IF_FAILED(CoRegisterPSClsid(iid, *proxyClsid));
                 }
 
-                _cookie = cookie;
+                _registrations.push_back(ApartmentRegistration{ apartment, cookie });
                 revokeOnFailure.release();
                 return S_OK;
             }
@@ -168,22 +199,38 @@ namespace Microsoft::Terminal::Protocol
             [[nodiscard]] HRESULT Unregister() noexcept
             {
                 std::lock_guard lock{ _mutex };
-                if (!_cookie)
+                if (_registrations.empty())
                 {
                     return S_OK;
                 }
 
-                const auto hr = CoRevokeClassObject(_cookie);
-                if (SUCCEEDED(hr))
+                ApartmentKey apartment{};
+                RETURN_IF_FAILED(GetCurrentApartmentKey(apartment));
+
+                for (auto it = _registrations.begin(); it != _registrations.end(); ++it)
                 {
-                    _cookie = 0;
+                    if (it->apartment == apartment)
+                    {
+                        const auto hr = CoRevokeClassObject(it->cookie);
+                        if (SUCCEEDED(hr))
+                        {
+                            _registrations.erase(it);
+                        }
+                        return hr;
+                    }
                 }
-                return hr;
+                return S_OK;
             }
 
         private:
+            struct ApartmentRegistration
+            {
+                ApartmentKey apartment{};
+                DWORD cookie = 0;
+            };
+
             std::mutex _mutex;
-            DWORD _cookie = 0;
+            std::vector<ApartmentRegistration> _registrations;
         };
 
         inline ProxyRegistration& ProxyRegistrationInstance() noexcept
@@ -206,8 +253,11 @@ namespace Microsoft::Terminal::Protocol
     }
     CATCH_RETURN()
 
-    // COM retains this DLL's factory and IID mappings process-locally for later
-    // marshaling. Pin the DLL so existing proxies survive factory revocation.
+    // COM registers in-process class factories per apartment while IID mappings
+    // are process-wide. Call in each COM apartment that marshals or unmarshals
+    // these interfaces (for example, both the protocol MTA and the handoff STA),
+    // and call UnregisterTerminalProtocolProxy from each registered apartment.
+    // The DLL is pinned so existing proxies survive factory revocation.
     [[nodiscard]] inline HRESULT RegisterProcessLocalProxyFactory(const wil::unique_hmodule& proxyDll) noexcept
     {
         return details::ProxyRegistrationInstance().Register(proxyDll.get());

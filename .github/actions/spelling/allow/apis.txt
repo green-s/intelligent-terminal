@@ -9,6 +9,8 @@ alignof
 APPEXECLINK
 APPLYTOSUBMENUS
 appxrecipe
+APTTYPE
+APTTYPEQUALIFIER
 bitfield
 bitfields
 BITMAPFILEHEADER
@@ -87,6 +89,7 @@ Lsa
 lsass
 LSHIFT
 LTGRAY
+MAINSTA
 MAINWINDOW
 medi
 memicmp

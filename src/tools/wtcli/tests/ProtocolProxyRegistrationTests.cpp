@@ -127,7 +127,7 @@ namespace RegistrationFixture
         ++classCalls;
         Microsoft::WRL::ComPtr<IPSFactoryBuffer> buffer;
         RETURN_IF_FAILED(factory->QueryInterface(IID_PPV_ARGS(buffer.GetAddressOf())));
-        *cookie = failClass ? 0 : Cookie;
+        *cookie = failClass ? 0 : (Cookie + classCalls - 1);
         return failClass ? E_OUTOFMEMORY : S_OK;
     }
 
@@ -189,6 +189,27 @@ static bool EqualBstr(BSTR value, const wchar_t* expected) noexcept
 {
     return value && SysStringLen(value) == wcslen(expected) && wcscmp(value, expected) == 0;
 }
+
+class TestHandoff final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, ITerminalHandoff3>
+{
+public:
+    std::atomic<bool> received{ false };
+
+    HRESULT STDMETHODCALLTYPE EstablishPtyHandoff(HANDLE* in, HANDLE* out, HANDLE /*signal*/, HANDLE /*reference*/,
+                                                  HANDLE /*server*/, HANDLE /*client*/, const TERMINAL_STARTUP_INFO* startupInfo) noexcept override
+    {
+        RETURN_HR_IF_NULL(E_POINTER, in);
+        RETURN_HR_IF_NULL(E_POINTER, out);
+        RETURN_HR_IF_NULL(E_INVALIDARG, startupInfo);
+        *in = nullptr;
+        *out = nullptr;
+        received = EqualBstr(startupInfo->pszTitle, L"handoff title") &&
+                   EqualBstr(startupInfo->pszIconPath, L"C:\\handoff.ico") &&
+                   startupInfo->iconIndex == 7 &&
+                   startupInfo->wShowWindow == SW_SHOWNORMAL;
+        return received ? S_OK : E_INVALIDARG;
+    }
+};
 
 class TestSink final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, ITerminalProtocolEventSink, ITerminalProtocolNativeAgent>
 {
@@ -391,6 +412,60 @@ try
             Check(classCalls == 2, "Successful scoped initialization is cached");
         }
         Check(revokeCalls == 2, "Scoped failure and successful destruction each revoke");
+
+        {
+            Protocol::details::ProxyRegistration multiApartment;
+            classCalls = revokeCalls = 0;
+            revokedCookie = 0;
+            mappings.clear();
+            failClass = false;
+            failMapping = 0;
+            THROW_IF_FAILED(multiApartment.Register(module.get()));
+            Check(classCalls == 1, "MTA registers its apartment factory");
+
+            HRESULT secondMtaResult = E_PENDING;
+            std::thread secondMta([&]() noexcept {
+                try
+                {
+                    const auto mta = wil::CoInitializeEx(COINIT_MULTITHREADED);
+                    THROW_IF_FAILED(multiApartment.Register(module.get()));
+                    secondMtaResult = S_OK;
+                }
+                catch (...)
+                {
+                    secondMtaResult = wil::ResultFromCaughtException();
+                }
+            });
+            secondMta.join();
+            THROW_IF_FAILED(secondMtaResult);
+            Check(classCalls == 1, "Second MTA thread shares the existing MTA registration");
+
+            HRESULT staLedgerResult = E_PENDING;
+            std::thread staLedger([&]() noexcept {
+                try
+                {
+                    const auto sta = wil::CoInitializeEx(COINIT_APARTMENTTHREADED);
+                    THROW_IF_FAILED(multiApartment.Register(module.get()));
+                    Check(classCalls == 2, "STA registers its own apartment factory independently of MTA");
+                    THROW_IF_FAILED(multiApartment.Register(module.get()));
+                    Check(classCalls == 2, "Repeated STA registration is idempotent");
+                    THROW_IF_FAILED(multiApartment.Unregister());
+                    Check(revokeCalls == 1 && revokedCookie == Cookie + 1, "STA unregister revokes only the STA cookie");
+                    THROW_IF_FAILED(multiApartment.Unregister());
+                    Check(revokeCalls == 1, "Repeated STA unregister is a no-op");
+                    staLedgerResult = S_OK;
+                }
+                catch (...)
+                {
+                    staLedgerResult = wil::ResultFromCaughtException();
+                }
+            });
+            staLedger.join();
+            THROW_IF_FAILED(staLedgerResult);
+
+            THROW_IF_FAILED(multiApartment.Unregister());
+            Check(revokeCalls == 2 && revokedCookie == Cookie, "MTA unregister revokes the MTA cookie after STA cleanup");
+        }
     }
     const auto info = reinterpret_cast<Protocol::details::GetProxyDllInfo>(GetProcAddress(module.get(), "GetProxyDllInfo"));
     const auto getFactory = reinterpret_cast<Protocol::details::DllGetClassObject>(GetProcAddress(module.get(), "DllGetClassObject"));
@@ -509,9 +584,91 @@ try
     THROW_IF_FAILED(callbackResult);
     Check(sink->received, "Callback crossed apartments through the local proxy");
     Check(sink->tabReceived && sink->splitReceived, "Both native agent calls crossed apartments with intact arguments");
+
+    // Verify STA-hosted ITerminalHandoff3 marshaling with the same shared
+    // ProxyRegistration that is already active on the MTA (Default Terminal path).
+    HRESULT handoffResult = E_PENDING;
+    std::thread handoffHost([&]() noexcept {
+        try
+        {
+            const auto sta = wil::CoInitializeEx(COINIT_APARTMENTTHREADED);
+            THROW_IF_FAILED(registration.Register(module.get()));
+            const auto revokeSta = wil::scope_exit([&]() noexcept { LOG_IF_FAILED(registration.Unregister()); });
+            THROW_IF_FAILED(registration.Register(module.get()));
+
+            Microsoft::WRL::ComPtr<IPSFactoryBuffer> staFactory;
+            THROW_IF_FAILED(CoGetClassObject(*clsid, CLSCTX_INPROC_SERVER, nullptr, IID_PPV_ARGS(&staFactory)));
+            Check(staFactory.Get() == directFactory.Get(), "STA COM lookup returned the factory from the loaded module");
+
+            auto handoff = Microsoft::WRL::Make<TestHandoff>();
+            Check(!!handoff, "Allocate STA handoff server");
+            Microsoft::WRL::ComPtr<IStream> handoffStream;
+            THROW_IF_FAILED(CoMarshalInterThreadInterfaceInStream(__uuidof(ITerminalHandoff3), handoff.Get(), &handoffStream));
+
+            std::atomic<bool> clientDone{ false };
+            HRESULT clientResult = E_PENDING;
+            std::thread handoffClient([marshaled = handoffStream.Detach(), &clientDone, &clientResult]() noexcept {
+                try
+                {
+                    const auto clientMta = wil::CoInitializeEx(COINIT_MULTITHREADED);
+                    {
+                        Microsoft::WRL::ComPtr<ITerminalHandoff3> handoffProxy;
+                        THROW_IF_FAILED(CoGetInterfaceAndReleaseStream(marshaled, IID_PPV_ARGS(&handoffProxy)));
+                        wil::unique_bstr title{ SysAllocString(L"handoff title") };
+                        wil::unique_bstr iconPath{ SysAllocString(L"C:\\handoff.ico") };
+                        THROW_IF_NULL_ALLOC(title);
+                        THROW_IF_NULL_ALLOC(iconPath);
+                        TERMINAL_STARTUP_INFO startupInfo{};
+                        startupInfo.pszTitle = title.get();
+                        startupInfo.pszIconPath = iconPath.get();
+                        startupInfo.iconIndex = 7;
+                        startupInfo.wShowWindow = SW_SHOWNORMAL;
+                        HANDLE inPipe = nullptr;
+                        HANDLE outPipe = nullptr;
+                        THROW_IF_FAILED(handoffProxy->EstablishPtyHandoff(&inPipe, &outPipe, nullptr, nullptr, nullptr, nullptr, &startupInfo));
+                    }
+                    clientResult = S_OK;
+                }
+                catch (...)
+                {
+                    clientResult = wil::ResultFromCaughtException();
+                }
+                clientDone.store(true);
+            });
+
+            MSG msg{};
+            while (!clientDone.load())
+            {
+                if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+                {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                else
+                {
+                    Sleep(1);
+                }
+            }
+            handoffClient.join();
+            THROW_IF_FAILED(clientResult);
+            Check(handoff->received, "STA ITerminalHandoff3 call crossed apartments through the local proxy");
+            handoffResult = S_OK;
+        }
+        catch (...)
+        {
+            handoffResult = wil::ResultFromCaughtException();
+        }
+    });
+    handoffHost.join();
+    THROW_IF_FAILED(handoffResult);
+
+    Microsoft::WRL::ComPtr<IPSFactoryBuffer> mtaFactoryAfterStaRevoke;
+    THROW_IF_FAILED(CoGetClassObject(*clsid, CLSCTX_INPROC_SERVER, nullptr, IID_PPV_ARGS(&mtaFactoryAfterStaRevoke)));
+    Check(mtaFactoryAfterStaRevoke.Get() == directFactory.Get(), "MTA proxy factory remains registered after STA revocation");
+
     THROW_IF_FAILED(registration.Unregister());
     THROW_IF_FAILED(registration.Unregister());
-    std::puts("PASS: package and injected token policy, registration failure/retry ledger, scoped retry, local factory, exact metadata IID set, sentinel overrides, callback and native agent marshaling");
+    std::puts("PASS: package and injected token policy, registration failure/retry ledger, multi-apartment registration, scoped retry, local factory, exact metadata IID set, sentinel overrides, callback, native agent, and STA handoff marshaling");
     return 0;
 }
 catch (...)

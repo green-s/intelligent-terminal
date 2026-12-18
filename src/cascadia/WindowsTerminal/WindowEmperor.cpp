@@ -17,6 +17,7 @@
 #include "AppHost.h"
 #include "TerminalProtocolComServer.h"
 #include "../inc/TerminalProtocolEnvironment.h"
+#include "../inc/TerminalProtocolProxyRegistration.h"
 #include "resource.h"
 #include "VirtualDesktopUtils.h"
 #include "../../types/inc/User32Utils.hpp"
@@ -40,6 +41,7 @@ WindowEmperor::~WindowEmperor()
 {
     // Revoke COM class factory before destroying resources.
     LOG_IF_FAILED(TerminalProtocolComServer::s_StopListening());
+    LOG_IF_FAILED(::Microsoft::Terminal::Protocol::UnregisterTerminalProtocolProxy());
 }
 
 #ifdef _WIN64
@@ -711,13 +713,26 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
         });
         // Do not expose handoff if the package-local proxy could not be
         // established: ambient COM resolution could load another package's DLL.
-        if (!_comClsid.empty())
+        // CoRegisterClassObject(..., CLSCTX_INPROC_SERVER, ...) is scoped to the
+        // calling apartment, so register the verified factory in this main STA
+        // in addition to the protocol server's MTA before exposing handoff.
+        HRESULT handoffProxyHr = _comClsid.empty() ? E_UNEXPECTED : S_OK;
+        if (SUCCEEDED(handoffProxyHr))
+        {
+            wil::unique_hmodule proxyDll;
+            handoffProxyHr = ::Microsoft::Terminal::Protocol::LoadAndVerifyLocalProxyDll(proxyDll);
+            if (SUCCEEDED(handoffProxyHr))
+            {
+                handoffProxyHr = ::Microsoft::Terminal::Protocol::RegisterProcessLocalProxyFactory(proxyDll);
+            }
+        }
+        if (SUCCEEDED(handoffProxyHr))
         {
             TerminalConnection::ConptyConnection::StartInboundListener();
         }
         else
         {
-            LOG_HR_MSG(E_UNEXPECTED, "Handoff listener disabled: package-local COM proxy initialization failed.");
+            LOG_HR_MSG(handoffProxyHr, "Handoff listener disabled: package-local COM proxy initialization failed.");
         }
     }
 
